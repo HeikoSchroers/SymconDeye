@@ -3,6 +3,7 @@
 declare(strict_types=1);
 
 require_once __DIR__ . '/../libs/VerbindungKette.php';
+require_once __DIR__ . '/../libs/Darstellung.php';
 
 /**
  * Deye-Mikrowechselrichter (SUN-M-Reihe, z. B. MI 2000W) mit vier Eingaengen.
@@ -25,18 +26,16 @@ require_once __DIR__ . '/../libs/VerbindungKette.php';
  *    Werte stehen; nach einer Weile ohne Antwort setzt das Modul die
  *    Leistungen auf 0 (die Abendleistung waere sonst die ganze Nacht da).
  */
-class DeyeMikrowechselrichter extends IPSModule
+class DeyeMikrowechselrichter extends IPSModuleStrict
 {
     use \SymconDeye\VerbindungKette;
+    use \SymconDeye\Darstellung;
 
     // Modus eines ModBus Gateways nicht anfassen: per RS485 ist es oft RTU.
     private const VERBINDUNG = ['Port' => 8899, 'GatewayMode' => null, 'LoggerSerial' => true];
     private const SOLARMAN_GATEWAY = '{CAA0055F-135C-4BCB-A952-D42190C25CEC}';
+    private const MODBUS_GATEWAY = '{A5F663AB-C400-4FE5-B207-4D67CC030564}';
     private const MODBUS_TX = '{E310B701-4AE7-458E-B618-EC13A1A6F6A8}';
-
-    // Darstellungen von IP-Symcon (/usr/share/symcon/presentations/)
-    private const P_WERT = '{3319437D-7CDE-699D-750A-3C6A3841FA75}';
-    private const P_ZEIT = '{497C4845-27FA-6E4F-AE37-5D951D3BDBF9}';
 
     private const BLOECKE = [[40, 40], [80, 40]];
 
@@ -48,7 +47,7 @@ class DeyeMikrowechselrichter extends IPSModule
         4 => [115, 116, 68, 77],
     ];
 
-    public function Create()
+    public function Create(): void
     {
         parent::Create();
 
@@ -56,11 +55,9 @@ class DeyeMikrowechselrichter extends IPSModule
         $this->RegisterPropertyInteger('ZeroAfter', 300);
         $this->RegisterTimer('Update', 0, 'DEYE_Update($_IPS[\'TARGET\']);');
         $this->registriereVerbindung();
-
-        $this->RequireParent(self::SOLARMAN_GATEWAY);
     }
 
-    public function ApplyChanges()
+    public function ApplyChanges(): void
     {
         parent::ApplyChanges();
 
@@ -69,9 +66,21 @@ class DeyeMikrowechselrichter extends IPSModule
         $this->wendeVerbindungAn();
     }
 
-    public function GetConfigurationForm()
+    public function GetConfigurationForm(): string
     {
         return $this->formularMitVerbindung(__DIR__ . '/form.json');
+    }
+
+    /**
+     * Die Konsole legt beim Anlegen ein eigenes Gateway an (frueher
+     * RequireParent): das Solarman V5 Gateway fuer den WLAN-Stick oder ein
+     * ModBus Gateway fuer RS485. Ein Gateway je Geraet, weil das Geraet seine
+     * Unit-ID und die Seriennummer des Sticks dort selbst eintraegt
+     * (libs/VerbindungKette.php).
+     */
+    public function GetCompatibleParents(): string
+    {
+        return (string) json_encode(['type' => 'require', 'moduleIDs' => [self::SOLARMAN_GATEWAY, self::MODBUS_GATEWAY]]);
     }
 
     // ===================== Oeffentliche Funktionen =====================
@@ -202,10 +211,14 @@ class DeyeMikrowechselrichter extends IPSModule
         } finally {
             restore_error_handler();
         }
-        // Das Solarman V5 Gateway liefert die Antwort UTF-8-kodiert (aus PHP
-        // kommen keine rohen Bytes durch), das ModBus Gateway roh.
-        if (is_string($antwort) && !self::stimmig($antwort, $funktion) && mb_check_encoding($antwort, 'UTF-8')) {
-            $roh = mb_convert_encoding($antwort, 'ISO-8859-1', 'UTF-8');
+        // Das ModBus Gateway liefert die Antwort als rohe Bytes. Das Solarman
+        // V5 Gateway liefert sie HEX-kodiert: Die Rueckgabe eines PHP-Moduls
+        // behandelt IP-Symcon als Text, rohe Bytes kaemen nicht unversehrt an.
+        // Verwechseln laesst sich das nicht - eine rohe Antwort beginnt mit
+        // dem Funktionscode (3), eine HEX-Antwort mit der Ziffer "0".
+        if (is_string($antwort) && !self::stimmig($antwort, $funktion)
+            && strlen($antwort) % 2 === 0 && ctype_xdigit($antwort)) {
+            $roh = (string) hex2bin($antwort);
             if (self::stimmig($roh, $funktion)) {
                 $antwort = $roh;
             }
@@ -236,103 +249,56 @@ class DeyeMikrowechselrichter extends IPSModule
 
     // ===================== Variablen =====================
 
+    /** Die Helfer p...() und registriereVariable() stehen in libs/Darstellung.php. */
     private function registerVariables(): void
     {
         $pos = 0;
-        $v = function (string $ident, string $name, int $typ, array $praes) use (&$pos): void {
+        $v = function (string $ident, string $name, int $typ, array $darstellung) use (&$pos): void {
             $pos += 10;
-            $this->registerVariable($ident, $name, $typ, $praes, $pos);
+            $this->registriereVariable($ident, $name, $typ, $darstellung, $pos);
         };
+        $bool = VARIABLETYPE_BOOLEAN;
+        $int = VARIABLETYPE_INTEGER;
+        $float = VARIABLETYPE_FLOAT;
 
-        $v('STATUS', 'Verbindung', 0, self::pBool('getrennt', 'verbunden', 'Network'));
-        $v('STAND', 'Letzte Aktualisierung', 1, self::pZeit());
+        // Vorlagen von IP-Symcon. "Leistung" zeigt ab 1000 W in kW.
+        $leistung = static fn (string $icon, int $stellen, float $max): array => self::pVorlage(
+            VARIABLE_TEMPLATE_VALUE_PRESENTATION_POWER,
+            ['ICON' => $icon, 'DIGITS' => $stellen, 'MIN' => 0, 'MAX' => $max]
+        );
+        $spannung = static fn (float $max): array => self::pVorlage(
+            VARIABLE_TEMPLATE_VALUE_PRESENTATION_VOLTAGE,
+            ['MIN' => 0, 'MAX' => $max]
+        );
+        $strom = static fn (float $max): array => self::pVorlage(
+            VARIABLE_TEMPLATE_VALUE_PRESENTATION_CURRENT,
+            ['MIN' => 0, 'MAX' => $max]
+        );
 
-        $v('AC_P', 'AC-Wirkleistung', 2, self::pWert(' W', 1, 'Lightning', 0, 2000));
-        $v('DC_P', 'DC-Leistung gesamt', 2, self::pWert(' W', 1, 'EnergySolar', 0, 2000));
-        $v('AC_U', 'Netzspannung', 2, self::pWert(' V', 1, 'Power', 0, 280));
-        $v('AC_I', 'Netzstrom', 2, self::pWert(' A', 2, 'Electricity', 0, 16));
-        $v('AC_F', 'Netzfrequenz', 2, self::pWert(' Hz', 2, 'Gauge', 45, 55));
-        $v('TEMP', 'Kühlkörpertemperatur', 2, self::pWert(' °C', 1, 'Temperature', -20, 100));
+        $v('STATUS', 'Verbindung', $bool, self::pBool('getrennt', 'verbunden', 'network-wired'));
+        $v('STAND', 'Letzte Aktualisierung', $int, self::pZeit());
 
-        $v('E_HEUTE', 'Ertrag heute', 2, self::pWert(' kWh', 2, 'EnergyProduction', 0, 20));
-        $v('E_GESAMT', 'Ertrag gesamt', 2, self::pWert(' kWh', 1, 'Gauge'));
+        $v('AC_P', 'AC-Wirkleistung', $float, $leistung('plug-circle-bolt', 1, 2000));
+        $v('DC_P', 'DC-Leistung gesamt', $float, $leistung('solar-panel', 1, 2000));
+        $v('AC_U', 'Netzspannung', $float, $spannung(280));
+        $v('AC_I', 'Netzstrom', $float, $strom(16));
+        $v('AC_F', 'Netzfrequenz', $float, self::pVorlage(
+            VARIABLE_TEMPLATE_VALUE_PRESENTATION_FREQUENCY,
+            ['ICON' => 'wave-sine', 'MIN' => 45, 'MAX' => 55]
+        ));
+        $v('TEMP', 'Kühlkörpertemperatur', $float, self::pWert(' °C', 1, 'temperature-half', -20, 100));
+
+        // Die Vorlage "Energie" rechnet in Wh; die Zaehler stehen in kWh.
+        $v('E_HEUTE', 'Ertrag heute', $float, self::pWert(' kWh', 2, 'solar-panel', 0, 20));
+        $v('E_GESAMT', 'Ertrag gesamt', $float, self::pWert(' kWh', 1, 'meter-bolt'));
 
         foreach (array_keys(self::EINGAENGE) as $n) {
-            $v("PV{$n}_U", "Eingang $n Spannung", 2, self::pWert(' V', 1, 'Power', 0, 60));
-            $v("PV{$n}_I", "Eingang $n Strom", 2, self::pWert(' A', 2, 'Electricity', 0, 20));
-            $v("PV{$n}_P", "Eingang $n Leistung", 2, self::pWert(' W', 0, 'Lightning', 0, 600));
-            $v("PV{$n}_E_HEUTE", "Eingang $n Ertrag heute", 2, self::pWert(' kWh', 2, 'EnergyProduction', 0, 10));
-            $v("PV{$n}_E_GESAMT", "Eingang $n Ertrag gesamt", 2, self::pWert(' kWh', 1, 'Gauge'));
+            $v("PV{$n}_U", "Eingang $n Spannung", $float, $spannung(60));
+            $v("PV{$n}_I", "Eingang $n Strom", $float, $strom(20));
+            $v("PV{$n}_P", "Eingang $n Leistung", $float, $leistung('solar-panel', 0, 600));
+            $v("PV{$n}_E_HEUTE", "Eingang $n Ertrag heute", $float, self::pWert(' kWh', 2, 'solar-panel', 0, 10));
+            $v("PV{$n}_E_GESAMT", "Eingang $n Ertrag gesamt", $float, self::pWert(' kWh', 1, 'meter-bolt'));
         }
-    }
-
-    private function registerVariable(string $ident, string $name, int $typ, array $praes, int $pos): void
-    {
-        $icon = $praes['ICON'] ?? '';
-        $darstellung = self::fuerTyp($praes, $typ);
-        switch ($typ) {
-            case 0:
-                $this->RegisterVariableBoolean($ident, $name, $darstellung, $pos);
-                break;
-            case 1:
-                $this->RegisterVariableInteger($ident, $name, $darstellung, $pos);
-                break;
-            default:
-                $this->RegisterVariableFloat($ident, $name, $darstellung, $pos);
-        }
-        $id = $this->GetIDForIdent($ident);
-        if ($icon !== '' && IPS_GetObject($id)['ObjectIcon'] !== $icon) {
-            IPS_SetIcon($id, $icon);
-        }
-    }
-
-    /**
-     * Darstellung so zuschneiden, dass IP-Symcon 9.1 sie annimmt. Seit 9.1
-     * ist ein unbekannter Parameter oder ein falscher Typ ein Fehler, und
-     * die ganze Instanz wird beim Start nicht mehr angelegt:
-     * - ICON kennt nur die Darstellung "Wert". Bei Datum/Zeit und Dauer
-     *   steht das Icon nur am Objekt (IPS_SetIcon).
-     * - MIN und MAX muessen den Typ der Variable haben, bei Ganzzahlen
-     *   also int statt float.
-     */
-    private static function fuerTyp(array $praes, int $typ): array
-    {
-        if ($praes['PRESENTATION'] !== self::P_WERT) {
-            unset($praes['ICON']);
-        }
-        foreach (['MIN', 'MAX'] as $grenze) {
-            if (isset($praes[$grenze])) {
-                $praes[$grenze] = $typ === 1 ? (int) round($praes[$grenze]) : (float) $praes[$grenze];
-            }
-        }
-        return $praes;
-    }
-
-    private static function pWert(string $suffix, int $digits, string $icon, float $min = 0.0, float $max = 0.0): array
-    {
-        return ['PRESENTATION' => self::P_WERT, 'SUFFIX' => $suffix, 'DIGITS' => $digits,
-                'ICON' => $icon, 'MIN' => $min, 'MAX' => $max];
-    }
-
-    /**
-     * Feste Texte fuer Ja/Nein-Werte. Nicht die Darstellung "Aufzaehlung": Die
-     * verlangt eine Aktion an der Variable, und ohne Aktion zeigt die
-     * Kachel-Visualisierung ein rotes "Aus". Die Darstellung "Wert" kennt
-     * fuer Ja/Nein-Werte feste Texte.
-     */
-    private static function pBool(string $aus, string $an, string $icon): array
-    {
-        $o = [];
-        foreach ([[false, $aus], [true, $an]] as [$wert, $text]) {
-            $o[] = ['Value' => $wert, 'Caption' => $text, 'IconActive' => false, 'IconValue' => '',
-                    'ColorActive' => false, 'ColorValue' => -1, 'ContentColorActive' => false, 'ContentColorValue' => -1];
-        }
-        return ['PRESENTATION' => self::P_WERT, 'ICON' => $icon, 'OPTIONS' => json_encode($o)];
-    }
-
-    private static function pZeit(string $icon = 'Clock'): array
-    {
-        return ['PRESENTATION' => self::P_ZEIT, 'DATE' => 2, 'TIME' => 1, 'MONTH_TEXT' => false, 'ICON' => $icon];
     }
 
     /** 32 Bit, niedriges Wort zuerst (Eigenheit 1). */
