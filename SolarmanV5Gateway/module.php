@@ -9,7 +9,11 @@ declare(strict_types=1);
  * Die Kinder sprechen dieselbe Schnittstelle wie mit dem ModBus Gateway von
  * IP-Symcon (DataID {E310B701-...}, Felder Function/Address/Quantity/Data)
  * und erhalten dieselbe Antwort: Funktionscode, Byteanzahl, Daten - nur
- * UTF-8-kodiert, weil ein PHP-Modul keine rohen Bytes zurueckgeben kann.
+ * HEX-kodiert, weil IP-Symcon die Rueckgabe eines PHP-Moduls als Text
+ * behandelt und rohe Bytes nicht unversehrt beim Kind ankaemen.
+ *
+ * Binaerdaten laufen ueberall HEX-kodiert (IPSModuleStrict): das Feld Buffer
+ * vom und zum Client Socket, das Feld Data der Kinder, die Antwort an sie.
  *
  * Darunter haengt ein Client Socket mit Adresse und Port des Sticks.
  * Seriennummer, Geraete-ID, Adresse und Port traegt das Geraetemodul darueber
@@ -25,23 +29,27 @@ declare(strict_types=1);
  * - Nachts ohne PV-Spannung ist er aus; der Client Socket meldet dann einen
  *   Fehler und verbindet sich spaeter von selbst wieder.
  */
-class SolarmanV5Gateway extends IPSModule
+class SolarmanV5Gateway extends IPSModuleStrict
 {
     private const CLIENT_SOCKET = '{3CFF0FD9-E306-41DB-9B5A-9D06D38576C3}';
     private const IO_TX = '{79827379-F36E-4ADA-8A95-5F8D1DC92FA9}';
 
-    public function Create()
+    public function Create(): void
     {
         parent::Create();
 
         $this->RegisterPropertyString('LoggerSerial', '');
         $this->RegisterPropertyInteger('DeviceID', 1);
         $this->RegisterPropertyInteger('Timeout', 5);
-
-        $this->RequireParent(self::CLIENT_SOCKET);
     }
 
-    public function ApplyChanges()
+    /** Darunter gehoert ein eigener Client Socket (frueher RequireParent). */
+    public function GetCompatibleParents(): string
+    {
+        return (string) json_encode(['type' => 'require', 'moduleIDs' => [self::CLIENT_SOCKET]]);
+    }
+
+    public function ApplyChanges(): void
     {
         parent::ApplyChanges();
 
@@ -49,23 +57,29 @@ class SolarmanV5Gateway extends IPSModule
         $this->SetBuffer('Warte', '');
         $this->SetBuffer('Antwort', '');
         $sn = $this->ReadPropertyString('LoggerSerial');
-        $this->SetStatus(preg_match('/^\d{1,10}$/', $sn) && (int) $sn <= 0xFFFFFFFF ? 102 : 201);
+        $this->SetStatus(preg_match('/^\d{1,10}$/', $sn) && (int) $sn <= 0xFFFFFFFF ? IS_ACTIVE : IS_EBASE + 1);
     }
 
     /** Anfrage eines Kindes (Modbus-Schnittstelle). Gibt die Antwort zurueck. */
-    public function ForwardData($JSONString)
+    public function ForwardData(string $JSONString): string
     {
         $d = json_decode($JSONString, true);
         if (!is_array($d) || !isset($d['Function'], $d['Address'], $d['Quantity'])) {
             return '';
         }
-        if ($this->GetStatus() !== 102 || !$this->HasActiveParent()) {
+        if ($this->GetStatus() !== IS_ACTIVE || !$this->HasActiveParent()) {
             return '';
         }
         $fc = (int) $d['Function'];
         $adr = (int) $d['Address'];
         $anz = (int) $d['Quantity'];
-        $daten = mb_convert_encoding((string) ($d['Data'] ?? ''), 'ISO-8859-1', 'UTF-8');
+        // Schreibdaten kommen HEX-kodiert, wie beim ModBus Gateway.
+        $hex = (string) ($d['Data'] ?? '');
+        if ($hex !== '' && (strlen($hex) % 2 !== 0 || !ctype_xdigit($hex))) {
+            $this->SendDebug('Anfrage', 'Feld Data ist nicht HEX-kodiert', 0);
+            return '';
+        }
+        $daten = $hex === '' ? '' : (string) hex2bin($hex);
 
         $rtu = $this->rtuAnfrage($fc, $adr, $anz, $daten);
         if ($rtu === null) {
@@ -93,18 +107,16 @@ class SolarmanV5Gateway extends IPSModule
             $this->SendDebug('Senden', bin2hex($rahmen), 0);
             $this->SendDataToParent(json_encode([
                 'DataID' => self::IO_TX,
-                'Buffer' => mb_convert_encoding($rahmen, 'UTF-8', 'ISO-8859-1'),
+                'Buffer' => bin2hex($rahmen),
             ]));
 
             $ende = microtime(true) + $timeout;
             while (microtime(true) < $ende) {
                 $antwort = $this->GetBuffer('Antwort');
                 if ($antwort !== '') {
-                    // Rohe Bytes kommen aus einem PHP-Modul nicht unversehrt
-                    // beim Kind an: IP-Symcon behandelt die Rueckgabe als
-                    // Text. Deshalb ausdruecklich als UTF-8 (jedes Byte ein
-                    // Zeichen); das Kind wandelt zurueck.
-                    return mb_convert_encoding(hex2bin($antwort), 'UTF-8', 'ISO-8859-1');
+                    // HEX, s. Kopf: rohe Bytes kaemen beim Kind nicht
+                    // unversehrt an. Das Kind wandelt zurueck.
+                    return $antwort;
                 }
                 IPS_Sleep(20);
             }
@@ -117,11 +129,13 @@ class SolarmanV5Gateway extends IPSModule
     }
 
     /** Daten vom Client Socket. Sucht V5-Rahmen und prueft sie gegen die offene Anfrage. */
-    public function ReceiveData($JSONString)
+    public function ReceiveData(string $JSONString): string
     {
         $d = json_decode($JSONString, true);
-        $neu = mb_convert_encoding((string) ($d['Buffer'] ?? ''), 'ISO-8859-1', 'UTF-8');
-        $rx = $this->GetBuffer('Rx') . $neu;
+        $hex = (string) ($d['Buffer'] ?? '');
+        $neu = (strlen($hex) % 2 === 0 && ctype_xdigit($hex)) ? (string) hex2bin($hex) : '';
+        // Der Empfangspuffer ist Text und vertraegt keine rohen Bytes: HEX.
+        $rx = (string) hex2bin($this->GetBuffer('Rx')) . $neu;
 
         while (($start = strpos($rx, "\xA5")) !== false) {
             $rx = substr($rx, $start);
@@ -146,7 +160,8 @@ class SolarmanV5Gateway extends IPSModule
             $this->rahmenPruefen($rahmen, $len);
         }
         // Der Puffer bleibt klein, auch wenn nur Unsinn kommt.
-        $this->SetBuffer('Rx', strlen($rx) > 2048 ? '' : $rx);
+        $this->SetBuffer('Rx', strlen($rx) > 2048 ? '' : bin2hex($rx));
+        return '';
     }
 
     private function rahmenPruefen(string $rahmen, int $len): void

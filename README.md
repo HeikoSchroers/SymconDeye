@@ -24,7 +24,7 @@ Gerätemodul deshalb ebenso unter einem normalen ModBus Gateway.
 
 ## Voraussetzungen
 
-- IP-Symcon ab 8.0, getestet mit 9.0
+- IP-Symcon ab 9.1 (bis Modulversion 1.1: ab 8.0)
 - Deye-Mikrowechselrichter mit Loggerstick im lokalen Netz, Port 8899
 - die Seriennummer des Sticks (Aufkleber am Stick, **nicht** die des
   Wechselrichters)
@@ -57,6 +57,20 @@ wird, überschreibt die Instanz beim nächsten Speichern.
 **Verbindung testen** (unten im Formular) prüft Gateway und Socket und liest
 einmal alle Werte. Darüber steht, wann zuletzt erfolgreich gelesen wurde.
 
+### Umstieg auf Version 1.2
+
+Ab 1.2 bauen beide Module auf `IPSModuleStrict` auf und brauchen IP-Symcon
+9.1. Instanzen, Variablen und Archiv bleiben, wie sie sind. Zu beachten:
+
+- Die Variablen des Moduls sind von außen schreibgeschützt. Ein Skript, das
+  sie mit `SetValue()` beschreibt, scheitert.
+- Legt ein Skript die Instanz mit `IPS_CreateInstance()` an, entsteht das
+  Gateway nicht mehr von selbst. Die Konsole legt Gateway und Client Socket
+  wie bisher an.
+- Binärdaten laufen zwischen Client Socket, Gateway und Gerät HEX-kodiert.
+  Wer ein eigenes Modul unter das Solarman V5 Gateway hängt, schickt das
+  Feld `Data` mit `bin2hex()` und bekommt die Antwort HEX-kodiert zurück.
+
 ### Umstieg von Version 1.0
 
 Bis 1.0 standen Adresse und Port im Client Socket, Seriennummer und
@@ -76,6 +90,11 @@ ein Wert abweicht.
 
 Die Leistung je Eingang ist Spannung × Strom; das Gerät meldet sie nicht
 selbst. Die DC-Leistung ist die Summe der Eingänge.
+
+Leistung, Spannung, Strom und Frequenz nutzen die Vorlagen von IP-Symcon.
+Leistungen ab 1000 W erscheinen deshalb in kW, unter 1 W in mW. Der Wert in
+der Variable bleibt in Watt. Die Icons stehen in der Darstellung und lassen
+sich am Objekt überschreiben.
 
 Die Gesamtzähler werden nie auf 0 gesetzt. Eine 0 ist immer ein Lesefehler,
 und das Archiv würde den ganzen Stand sonst neu zählen.
