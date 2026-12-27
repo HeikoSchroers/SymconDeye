@@ -65,6 +65,10 @@
         {
             "type": "Label",
             "caption": "Nachts ist der Stick aus. Nach dieser Zeit ohne Antwort zeigen Leistung und Strom 0 statt der letzten Abendwerte. 0 schaltet das ab."
+        },
+        {
+            "type": "Label",
+            "caption": "Antwortet der Stick drei Minuten nicht, schaltet die Instanz den Client Socket aus. Sie prüft jede Minute, ob er wieder da ist, und schaltet den Socket dann ein."
         }
     ],
     "actions": [
