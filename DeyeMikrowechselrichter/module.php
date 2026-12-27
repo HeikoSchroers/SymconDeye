@@ -25,10 +25,15 @@ require_once __DIR__ . '/../libs/Darstellung.php';
  * 3. Nachts ohne PV-Spannung ist der Stick aus. Dann bleiben die letzten
  *    Werte stehen; nach einer Weile ohne Antwort setzt das Modul die
  *    Leistungen auf 0 (die Abendleistung waere sonst die ganze Nacht da).
+ *    Den Client Socket schaltet es so lange aus und prueft nur noch, ob der
+ *    Stick wieder antwortet (pflegeVerbindung()).
  */
 class DeyeMikrowechselrichter extends IPSModuleStrict
 {
-    use \SymconDeye\VerbindungKette;
+    // TestConnection() ist unten ueberschrieben und ruft die Fassung der Kette auf.
+    use \SymconDeye\VerbindungKette {
+        TestConnection as private testeKette;
+    }
     use \SymconDeye\Darstellung;
 
     // Modus eines ModBus Gateways nicht anfassen: per RS485 ist es oft RTU.
@@ -38,6 +43,11 @@ class DeyeMikrowechselrichter extends IPSModuleStrict
     private const MODBUS_TX = '{E310B701-4AE7-458E-B618-EC13A1A6F6A8}';
 
     private const BLOECKE = [[40, 40], [80, 40]];
+
+    /** Sekunden zwischen zwei Pruefungen, ob der Stick wieder antwortet. */
+    private const PROBE_ALLE = 60;
+    /** Antwortet der Stick so viele Sekunden nicht, wird der Client Socket ausgeschaltet. */
+    private const RUHE_NACH = 180;
 
     /** Register je Eingang: Spannung, Strom, Ertrag heute, Ertrag gesamt (lo, hi). */
     private const EINGAENGE = [
@@ -134,6 +144,35 @@ class DeyeMikrowechselrichter extends IPSModuleStrict
         return true;
     }
 
+    /**
+     * "Verbindung testen". Ruht die Verbindung (pflegeVerbindung()), ist der
+     * Client Socket ausgeschaltet. Die Pruefung der Kette hielte das fuer den
+     * abgewaehlten Haken "Verbindung aktiv". Deshalb zuerst nachsehen, ob der
+     * Stick wieder antwortet, und den Socket dann einschalten.
+     */
+    public function TestConnection(): bool
+    {
+        [, $so] = $this->kette();
+        $host = trim($this->ReadPropertyString('Host'));
+        if ($so > 0 && $host !== '' && $this->ReadPropertyBoolean('Open') && !IPS_GetProperty($so, 'Open')) {
+            $port = $this->ReadPropertyInteger('Port');
+            if (!self::antwortet($host, $port)) {
+                echo sprintf(
+                    'Der Stick antwortet nicht auf %s:%d. Die Verbindung ruht, bis er wieder da ist; das Modul prüft das jede Minute. %s',
+                    $host,
+                    $port,
+                    $this->hinweisOhneAntwort()
+                );
+                return false;
+            }
+            if ($this->schalteSocket($so, true)) {
+                $this->SetBuffer('WegSeit', '');
+                $this->LogMessage('Der Stick antwortet wieder. Verbindung eingeschaltet.', KL_MESSAGE);
+            }
+        }
+        return $this->testeKette();
+    }
+
     /** Fuer "Verbindung testen" (libs/VerbindungKette.php). */
     private function hinweisOhneAntwort(): string
     {
@@ -189,7 +228,7 @@ class DeyeMikrowechselrichter extends IPSModuleStrict
     private function sendModbus(int $funktion, int $adresse, int $anzahl): ?string
     {
         if (!$this->HasActiveParent()) {
-            $this->weckeSocket();
+            $this->pflegeVerbindung();
             return null;
         }
         $fehler = '';
@@ -245,6 +284,120 @@ class DeyeMikrowechselrichter extends IPSModuleStrict
             return strlen($a) === 2;
         }
         return ord($a[0]) === $funktion && strlen($a) === 2 + ord($a[1]);
+    }
+
+    // ===================== Verbindung =====================
+
+    /**
+     * Haelt die Verbindung zum Stick, ohne nachts das Protokoll zu fuellen.
+     * Steht hier an Stelle von weckeSocket() aus libs/VerbindungKette.php.
+     *
+     * Der Stick geht ohne PV-Spannung aus. Bis Version 1.2 wendete das Modul
+     * den Client Socket dann jede Minute neu an. Das gab zwei Protokollzeilen
+     * je Minute, dazu die Fehlermeldungen, mit denen IP-Symcon seine eigenen
+     * Verbindungsversuche quittiert (27.12.2026: 534 + 534 + 19 Zeilen).
+     *
+     * Ablauf, hoechstens ein Schritt je PROBE_ALLE Sekunden:
+     * 1. Faellt die Verbindung aus, wird der Socket einmal neu angewendet. Das
+     *    genuegt tagsueber, wenn der Stick nur die Verbindung getrennt hat.
+     * 2. Klappt das nicht, prueft das Modul nur noch, ob der Port des Sticks
+     *    antwortet. Den Socket fasst es dabei nicht an.
+     * 3. Antwortet der Port RUHE_NACH Sekunden lang nicht, schaltet es den
+     *    Socket aus. Dann versucht auch IP-Symcon nichts mehr.
+     * 4. Antwortet der Port wieder, schaltet es den Socket ein.
+     *
+     * Der Haken "Verbindung aktiv" des Geraets bleibt dabei, wie er ist. Wird
+     * das Geraet neu angewendet, traegt gleicheKetteAb() den Socket wieder als
+     * offen ein. Danach laeuft der Ablauf von vorn.
+     */
+    private function pflegeVerbindung(): void
+    {
+        [, $so] = $this->kette();
+        $host = trim($this->ReadPropertyString('Host'));
+        if ($so === 0 || !$this->ReadPropertyBoolean('Open') || $host === '') {
+            return;
+        }
+        $ruht = !IPS_GetProperty($so, 'Open');
+        if (!$ruht && IPS_GetInstance($so)['InstanceStatus'] < IS_EBASE) {
+            return;   // Der Socket steht: Dann fehlt es am Gateway, nicht an der Verbindung.
+        }
+        if (time() - (int) $this->GetBuffer('Probe') < self::PROBE_ALLE) {
+            return;
+        }
+        $this->SetBuffer('Probe', (string) time());
+
+        $wegSeit = (int) $this->GetBuffer('WegSeit');
+        if ($wegSeit !== 0 && (int) $this->GetValue('STAND') >= $wegSeit) {
+            $wegSeit = 0;   // Seitdem wurde wieder gelesen: Das ist ein neuer Ausfall.
+        }
+        if ($wegSeit === 0) {
+            if (!$ruht && $this->schalteSocket($so, true)) {
+                $this->SetBuffer('WegSeit', '');
+                return;   // Schritt 1 hat gereicht.
+            }
+            $this->SetBuffer('WegSeit', (string) time());
+            return;
+        }
+
+        if (self::antwortet($host, $this->ReadPropertyInteger('Port'))) {
+            if ($this->schalteSocket($so, true)) {
+                $this->SetBuffer('WegSeit', '');
+                if ($ruht) {
+                    $this->LogMessage('Der Stick antwortet wieder. Verbindung eingeschaltet.', KL_MESSAGE);
+                }
+            }
+            return;
+        }
+        if (!$ruht && time() - $wegSeit >= self::RUHE_NACH) {
+            $this->schalteSocket($so, false);
+            $this->LogMessage('Der Stick antwortet nicht (nachts ist er aus). Die Verbindung ruht, bis er wieder da ist.', KL_MESSAGE);
+        }
+    }
+
+    /** Antwortet der Port? Verbindung aufbauen und gleich wieder schliessen, hoechstens 1 s. */
+    private static function antwortet(string $host, int $port): bool
+    {
+        $nr = 0;
+        $text = '';
+        $verbindung = @fsockopen($host, $port, $nr, $text, 1.0);
+        if ($verbindung === false) {
+            return false;
+        }
+        fclose($verbindung);
+        return true;
+    }
+
+    /**
+     * Schaltet den Client Socket ein oder aus und wendet ihn an. Gibt zurueck,
+     * ob er danach verbunden ist.
+     */
+    private function schalteSocket(int $so, bool $offen): bool
+    {
+        // Ein Socket, der sein Ziel nicht erreicht, meldet das beim Anwenden
+        // als Warnung. Die soll den Abruf nicht abbrechen.
+        $fehler = '';
+        set_error_handler(static function (int $nr, string $text) use (&$fehler): bool {
+            $fehler = $text;
+            return true;
+        });
+        try {
+            if ((bool) IPS_GetProperty($so, 'Open') !== $offen) {
+                IPS_SetProperty($so, 'Open', $offen);
+            }
+            IPS_ApplyChanges($so);
+        } catch (\Throwable $e) {
+            $fehler = $e->getMessage();
+        } finally {
+            restore_error_handler();
+        }
+        $status = IPS_GetInstance($so)['InstanceStatus'];
+        $this->SendDebug('Verbindung', sprintf(
+            '#%d %s: %s',
+            $so,
+            $offen ? 'eingeschaltet' : 'ausgeschaltet',
+            $status === IS_ACTIVE ? 'verbunden' : ($fehler ?: 'Status ' . $status)
+        ), 0);
+        return $status === IS_ACTIVE;
     }
 
     // ===================== Variablen =====================

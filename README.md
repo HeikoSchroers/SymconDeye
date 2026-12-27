@@ -57,6 +57,34 @@ wird, überschreibt die Instanz beim nächsten Speichern.
 **Verbindung testen** (unten im Formular) prüft Gateway und Socket und liest
 einmal alle Werte. Darüber steht, wann zuletzt erfolgreich gelesen wurde.
 
+### Nachts ruht die Verbindung (ab Version 1.3)
+
+Ohne PV-Spannung ist der Stick aus. Die Instanz geht dann so vor:
+
+1. Fällt die Verbindung aus, baut sie den Client Socket einmal neu auf. Das
+   genügt tagsüber, wenn der Stick nur die Verbindung getrennt hat.
+2. Klappt das nicht, prüft sie jede Minute, ob der Port des Sticks antwortet.
+   Den Socket fasst sie dabei nicht an.
+3. Antwortet der Port drei Minuten lang nicht, schaltet sie den Client Socket
+   aus (er zeigt dann den Status „inaktiv“). Im Protokoll steht einmal
+   „Der Stick antwortet nicht (nachts ist er aus). Die Verbindung ruht, bis
+   er wieder da ist.“
+4. Antwortet der Port wieder, schaltet sie den Socket ein. Im Protokoll
+   steht einmal „Der Stick antwortet wieder. Verbindung eingeschaltet.“
+
+Der Haken „Verbindung aktiv“ der Instanz bleibt dabei gesetzt. Ein
+ausgeschalteter Client Socket ist nachts also der Normalfall und kein
+Fehler. „Verbindung testen“ sagt in diesem Zustand, dass die Verbindung ruht.
+
+Bis Version 1.2 baute die Instanz den Socket nachts jede Minute neu auf.
+Das gab zwei Protokollzeilen je Minute und dazu die Fehlermeldungen der
+Verbindungsversuche von IP-Symcon.
+
+### Umstieg auf Version 1.3
+
+Nichts zu tun. Nach dem Update schaltet die Instanz den Client Socket aus,
+solange der Stick nicht antwortet (s. „Nachts ruht die Verbindung“).
+
 ### Umstieg auf Version 1.2
 
 Ab 1.2 bauen beide Module auf `IPSModuleStrict` auf und brauchen IP-Symcon
@@ -102,7 +130,8 @@ und das Archiv würde den ganzen Stand sonst neu zählen.
 **Nachts** ist der Stick ohne PV-Spannung aus. Bei einem Lesefehler setzt
 das Modul zunächst nur „Verbindung" auf getrennt; die Werte bleiben stehen,
 damit kurze Aussetzer keine Nullen ins Archiv schreiben. Kommt länger keine
-Antwort (Vorgabe 300 Sekunden), zeigen Leistung und Strom 0.
+Antwort (Vorgabe 300 Sekunden), zeigen Leistung und Strom 0. Den Client
+Socket schaltet die Instanz so lange aus (s. „Nachts ruht die Verbindung“).
 
 Das Modul liest nur. Es schreibt nichts an den Wechselrichter.
 
